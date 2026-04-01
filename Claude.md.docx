@@ -1,0 +1,293 @@
+# CWPT Email Marketing Intelligence Agent
+
+## What this system is
+An email marketing intelligence agent for CWPT (Corrective Wellness Performance Training).
+It is NOT a simple drip sequence. It is a self-improving system that:
+- Receives leads from Zapier webhook (quiz completion + opt-in)
+- Routes them into the correct email sequence based on quiz_archetype
+- Sends emails on the correct schedule via Resend API
+- Receives delivery events (opens, clicks, unsubscribes, bounces) from Resend webhooks
+- Logs all activity to Google Sheets
+- Exposes an analytics endpoint that calls the Claude API to analyze campaign
+  performance and return specific recommendations for subject lines, send times,
+  sequence adjustments, and offer presentation
+
+## Business context
+Owner: Brandon (CWPT — Corrective Wellness Performance Training)
+Brand positioning: "Root Cause. Real Results."
+Primary offer: M3 free trial (quiz to trial conversion)
+Secondary offers: OPT coaching ($500-600/mo), Biomechanics 1:1 ($5,000)
+Quiz archetypes: 8 total (from Opinion Stage quiz, routed via Zapier tags)
+Voice rule: No em dashes anywhere in any user-facing output this system produces
+
+## Stack
+- Runtime: Node.js 20 LTS
+- Framework: Express
+- Email delivery: Resend API
+- Database: Google Sheets (via googleapis npm package)
+- Hosting: Railway (free tier)
+- Scheduler: External cron (cron-job.org) hits POST /process-queue every 5 minutes
+- AI analysis: Anthropic Claude API (claude-sonnet-4-6) for performance intelligence
+
+## Architecture
+Five modules. Build them in this order. Do not skip ahead.
+
+### Module 1: Webhook Intake (/webhook/zapier)
+POST endpoint that receives: first_name, email, quiz_archetype, source (optional)
+Validates input. Adds contact to Google Sheets Contacts tab.
+Queues all 5 emails in the Queue tab with scheduled send_at timestamps.
+Responds 200 OK within 2 seconds (Zapier times out at 2s).
+
+### Module 2: Queue Processor (/process-queue)
+POST endpoint triggered by external cron every 5 minutes.
+Reads Queue tab. Finds rows where send_at <= now AND status = 'pending'.
+Checks suppression: if contact status = 'converted' or 'unsubscribed', mark as suppressed, skip.
+Sends due emails via Resend. Updates Queue row: status = 'sent', sent_at = timestamp.
+Logs each send to Send Log tab.
+Handle Resend errors: retry 3x with 30-second backoff. After 3 failures, status = 'failed'.
+
+### Module 3: Event Receiver (/webhook/resend)
+POST endpoint for Resend webhook events.
+Events to handle: email.opened, email.clicked, email.bounced,
+  email.complained, email.unsubscribed, email.delivery_delayed
+Log each event to Events tab with: email, event_type, email_number, sequence_id, timestamp.
+On email.unsubscribed or email.complained: immediately update Contact status = 'unsubscribed',
+  mark all pending queue rows for that email as status = 'suppressed'.
+
+### Module 4: Suppression (/webhook/suppress)
+POST endpoint accepting: email, reason
+Called by Zapier when a lead books a call OR completes M3 purchase.
+Updates contact status = 'converted'. Suppresses all pending queue rows.
+This prevents emailing people who already said yes.
+
+### Module 5: Analytics Engine (/analytics)
+GET endpoint (authenticated via API key header).
+Reads all tabs from Google Sheets: Contacts, Queue, Send Log, Events.
+Builds a structured performance report:
+  - Total contacts in system
+  - Sequence completion rate (how many reach Email 5)
+  - Open rate per email in sequence
+  - Click rate per email in sequence
+  - Conversion rate (contacts who became 'converted' after entering sequence)
+  - Unsubscribe rate per email
+  - Best performing subject line (highest open rate)
+  - Drop-off point (which email loses the most people)
+Calls Claude API with this report + a system prompt that analyzes the data
+  and returns specific, actionable recommendations.
+Returns the raw metrics AND the Claude-generated recommendations as JSON.
+
+## Google Sheets Schema
+One spreadsheet, five tabs:
+
+Contacts tab:
+  email | first_name | quiz_archetype | source | subscribed_at | status
+  status values: active | converted | unsubscribed | bounced
+
+Queue tab:
+  id | email | sequence_id | email_number | scheduled_at | send_at | status | sent_at
+  status values: pending | sent | failed | suppressed
+
+Send Log tab:
+  id | email | sequence_id | email_number | sent_at | resend_message_id | subject
+
+Events tab:
+  id | email | event_type | email_number | sequence_id | timestamp | metadata
+
+Analytics Cache tab:
+  generated_at | report_json | recommendations_json
+
+## Email templates
+Stored in /templates folder as .html files.
+File naming: sequence_[sequence_id]_email_[number].html
+Current sequence: sequence_quiz_nurture — emails 1 through 5.
+Template variables use {{variable_name}} syntax.
+Variables available: {{first_name}}, {{quiz_archetype}}, {{archetype_test}}
+
+## Environment variables (never hardcode these)
+RESEND_API_KEY=
+GOOGLE_SHEETS_ID=
+GOOGLE_SERVICE_ACCOUNT_JSON=
+ANTHROPIC_API_KEY=
+ANALYTICS_API_KEY=
+RESEND_WEBHOOK_SECRET=
+
+## What this is NOT
+- Not a full ESP (we are not building email list management UI)
+- Not a marketing dashboard (analytics endpoint returns JSON, consumed elsewhere)
+- Not a general-purpose email platform (it is CWPT-specific)
+
+## Success criteria for each module
+Module 1: Receives Zapier POST, contact appears in Sheets, 5 queue rows created, returns 200 in <2s
+Module 2: Cron hit processes all due rows, emails land in inbox, Sheets updated correctly
+Module 3: Resend test webhook updates Events tab, unsubscribe suppresses contact and queue
+Module 4: Zapier test call marks contact converted, queue rows suppressed
+Module 5: Returns valid JSON with metrics + Claude recommendations, authenticated
+
+## Do not modify
+- /templates folder contents (populated separately)
+- .env file (populated manually before deployment)
+```
+
+---
+
+## FILE 2: THE BUILD PROMPT
+
+This is what you paste into Claude Code after creating the CLAUDE.md. Use `/plan` mode first.
+```
+/plan
+
+You are building the CWPT Email Marketing Intelligence Agent described in CLAUDE.md.
+
+Build all five modules in the exact order specified. Do not start Module 2 until Module 1 passes its success criteria. Do not start Module 3 until Module 2 passes. Treat each success criterion as a required gate before proceeding.
+
+START HERE — Module 1 only:
+
+Build the Express app scaffolding and Module 1 (webhook intake).
+
+Requirements:
+1. Initialize a Node.js 20 project with Express, googleapis, resend, @anthropic-ai/sdk, dotenv
+2. Set up the Google Sheets connection using service account auth
+3. Create the five-tab Sheets schema (Contacts, Queue, Send Log, Events, Analytics Cache)
+   — write a /setup endpoint that creates all tabs and headers on first run
+4. Build POST /webhook/zapier that:
+   - Validates: first_name (string), email (valid email), quiz_archetype (one of 8 valid values)
+   - On invalid input: returns 400 with specific error, logs to console
+   - On valid input: upserts contact in Contacts tab (update if email exists, insert if not)
+   - Creates 5 queue rows with these scheduled_at offsets from now:
+     Email 1: 0 minutes (immediate)
+     Email 2: 1440 minutes (24 hours)
+     Email 3: 2880 minutes (48 hours)
+     Email 4: 5760 minutes (96 hours)
+     Email 5: 8640 minutes (144 hours)
+   - Returns 200 OK with {success: true, contact_id: email} within 2 seconds
+   - Entire handler including Sheets write must complete in under 2 seconds (Zapier timeout)
+   - If Sheets write would exceed 2s, queue it asynchronously and return 200 immediately
+5. Create /health endpoint returning system status and current queue depth
+6. Create railway.json with the correct start command
+7. Create .env.example with all required variables (no actual values)
+8. Create README.md with setup steps for someone who has never touched Node.js
+
+After Module 1 is complete and passing its success criteria, tell me and I will ask you to proceed to Module 2.
+
+Rules for all code in this project:
+- Every function that touches external services (Resend, Sheets, Claude API) must have try/catch with specific error logging
+- No hardcoded credentials, URLs, or magic strings — everything in environment variables or a constants file
+- Every endpoint returns consistent JSON: {success: boolean, data?: any, error?: string}
+- Log every incoming webhook to console with timestamp and truncated payload (never log full email content in production)
+- Code comments explain the business reason, not the syntax
+```
+
+---
+
+## THE BUILD SEQUENCE (Module by Module)
+
+After Module 1 is confirmed working, paste this to proceed:
+
+**Module 2 prompt:**
+```
+Module 1 is passing. Build Module 2: the queue processor.
+
+POST /process-queue endpoint requirements:
+- Reads Queue tab, finds rows where send_at <= now AND status = 'pending'
+- For each due row: checks Contacts tab for that email's status
+  - If status = 'unsubscribed', 'converted', or 'bounced': mark queue row status = 'suppressed', skip
+  - If status = 'active': proceed to send
+- Loads the correct template from /templates/sequence_quiz_nurture_email_[number].html
+- Replaces {{first_name}}, {{quiz_archetype}}, {{archetype_test}} with contact data
+  - {{archetype_test}} maps to a constants file with one test per archetype (I will populate this)
+- Sends via Resend API with correct from/to/subject/html
+- On Resend success: updates queue row status = 'sent', sent_at = now; appends to Send Log tab
+- On Resend failure: retry up to 3 times with 30s backoff; after 3 failures set status = 'failed'
+- Process a maximum of 50 emails per cron hit to stay within Railway free tier limits
+- Returns JSON with: {processed: N, sent: N, suppressed: N, failed: N}
+
+Also create a constants file at /constants/archetypes.js containing:
+- The 8 valid archetype names (I will provide these — use placeholders for now)
+- The archetype_test value for each (use placeholder text)
+- The subject line suffix per archetype for Email 1 subject personalization
+```
+
+**Module 3 prompt:**
+```
+Module 2 is passing. Build Module 3: the Resend event receiver.
+
+POST /webhook/resend requirements:
+- Verify Resend webhook signature using RESEND_WEBHOOK_SECRET env var
+  (reject with 401 if signature invalid)
+- Parse the event payload. Handle these event types:
+  email.sent | email.delivered | email.opened | email.clicked |
+  email.bounced | email.complained | email.unsubscribed | email.delivery_delayed
+- Extract from the payload: email address, event type, and any click URL (for click events)
+- Find the matching Send Log row to get email_number and sequence_id
+- Append to Events tab: id, email, event_type, email_number, sequence_id, timestamp, metadata (URL for clicks)
+- For email.unsubscribed and email.complained:
+  - Update Contacts tab: status = 'unsubscribed'
+  - Find all pending/failed queue rows for that email, set status = 'suppressed'
+  - Log: console.warn with email hash (not plaintext) and event type
+- For email.bounced (hard bounce):
+  - Update Contacts tab: status = 'bounced'
+  - Suppress all pending queue rows
+- Return 200 OK for all valid events (Resend requires 200 or it retries)
+- Return 400 only for invalid signatures
+```
+
+**Module 4 prompt:**
+```
+Module 3 is passing. Build Module 4: the suppression endpoint.
+
+POST /webhook/suppress requirements:
+- Accept: {email: string, reason: 'converted' | 'unsubscribed' | 'manual'}
+- Authenticate with a simple bearer token (SUPPRESSION_API_KEY env var)
+- Update Contacts tab: status = reason value
+- Find all queue rows for that email with status = 'pending' or 'failed'
+  Set them to status = 'suppressed'
+- Return: {suppressed: true, queue_rows_cleared: N}
+- This endpoint is called by Zapier when:
+  (a) Lead books a discovery call (converted)
+  (b) Lead completes M3 trial signup (converted)
+
+Add SUPPRESSION_API_KEY to .env.example and README setup steps.
+```
+
+**Module 5 prompt:**
+```
+Module 4 is passing. Build Module 5: the analytics engine.
+
+GET /analytics requirements:
+- Authenticate via x-api-key header matching ANALYTICS_API_KEY env var
+- Read all four data tabs from Google Sheets (Contacts, Queue, Send Log, Events)
+- Compute these metrics:
+  total_contacts | active_contacts | converted_contacts | unsubscribed_contacts
+  sequence_completion_rate (% who receive all 5 emails)
+  per_email_stats array for emails 1-5, each containing:
+    sent_count | open_count | open_rate | click_count | click_rate | unsubscribe_count
+  overall_conversion_rate (converted / total_contacts)
+  drop_off_email (email number with highest exit rate)
+  best_subject_line (email with highest open rate)
+  days_in_operation | total_sends
+
+- Call the Claude API (claude-sonnet-4-6) with this system prompt and the computed metrics:
+
+SYSTEM PROMPT FOR ANALYTICS CLAUDE:
+"You are an email marketing analyst for CWPT, a clinical corrective exercise and performance coaching brand. The brand positions around 'Root Cause. Real Results.' The current email sequence nurtures quiz leads through mechanism education to a free 7-week trial offer.
+
+Analyze the performance metrics provided and return a JSON object with this exact structure:
+{
+  overall_assessment: string (2-3 sentences, direct and specific),
+  priority_fixes: array of up to 3 objects each with {issue, fix, expected_impact},
+  subject_line_recommendations: array of up to 3 objects each with {email_number, current_approach, recommended_approach, rationale},
+  sequence_adjustments: array of up to 2 objects each with {email_number, change_type, recommendation},
+  offer_presentation_notes: string (specific to Email 5 based on click/conversion data)
+}
+
+Be specific. Reference actual numbers from the data. Do not use generic best practices. Everything must be grounded in the CWPT brand positioning and the specific metrics provided."
+
+- Cache the result in Analytics Cache tab with generated_at timestamp
+- Return the full JSON: {metrics: {...}, recommendations: {...}, generated_at: timestamp}
+- If data is insufficient (fewer than 20 sends), return {error: 'insufficient_data', minimum_sends_required: 20}
+
+Final tasks for Module 5:
+- Add GET /analytics/cached that returns the most recent cached result without a new Claude call
+- Write a brief test in README for how to call the analytics endpoint with curl
+- Run a final check: do all five endpoints have consistent error handling and logging?
+- Generate a final architecture diagram in ASCII art and add it to README.md
